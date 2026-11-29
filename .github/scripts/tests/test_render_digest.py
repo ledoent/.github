@@ -269,3 +269,42 @@ def test_render_ledoent_check_failures():
     assert "conflict" in body
     assert "gitaggregate failed with conflicts" in body
 
+
+
+# --- 2026-11-29 ---
+
+
+def test_orphan_branch_has_its_own_section_and_subject_tag():
+    r = {**_sync(200), "orphan": True, "branch": "20.0", "repo": "ledoent/OpenUpgrade"}
+    subj, body, exit_marker = render_digest.render([r], {}, [])
+    assert "no shared history" in subj
+    assert "No shared history with upstream" in body
+    assert "Sync failures" not in body
+    assert exit_marker == "0"
+
+
+def test_safe_to_reset_prints_the_reset_command():
+    r = {**_sync(200), "repo": "ledoent/social", "diverged": True, "ahead_by": 12,
+         "behind_by": 145, "ahead_commits": ["Merge branch 'OCA:18.0' into 18.0"],
+         "safe_to_reset": True, "reset_sha": "abc123"}
+    _, body, _ = render_digest.render([r], {}, [])
+    assert "Safe to reset" in body
+    assert "repos/ledoent/social/git/refs/heads/18.0 -f sha=abc123 -F force=true" in body
+
+
+def test_retire_and_excluded_are_listed_but_not_conflicts():
+    rebases = [
+        _reb("19.0-mig-gone", "superseded", status=200),
+        _reb("19.0-mig-closed", "pr-closed", status=200),
+        _reb("19.0-fix-parked", "excluded", status=200),
+    ]
+    subj, body, _ = render_digest.render([_sync(200, "none")], {}, [], rebases)
+    assert "rebase conflict" not in subj
+    assert "2 to retire" in body and "1 excluded" in body
+    assert "19.0-mig-gone" in body and "19.0-fix-parked" in body
+
+
+def test_skip_reason_is_shown():
+    r = {**_sync(404, skipped=True), "branch": "20.0", "skip_reason": "missing on fork"}
+    _, body, _ = render_digest.render([r], {}, [])
+    assert "missing on fork" in body

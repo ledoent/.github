@@ -4,14 +4,19 @@
 #
 #   repo:               org/name on GitHub (must be a fork).
 #   branches:           list of branches to keep in sync via merge-upstream.
-#                       Add 20.0 here when OCA cuts it; remove 18.0 when
-#                       you stop caring about that release. The script
-#                       no-ops branches that don't exist on the fork.
+#                       Remove a series when you stop caring about it. A
+#                       branch that exists on only one side is reported as
+#                       skipped, with which side is missing it.
 #   upstream_org:       parent org for the [MIG] digest query. null = skip
 #                       the digest portion (e.g. non-OCA forks).
-#   upstream_track:     branch on upstream to watch for [MIG] activity.
-#                       Typically the NEXT major version since migrations
-#                       land there.
+#   upstream_track:     branch on upstream to watch for [MIG] activity, and
+#                       the base `rebase_globs` branches are rebased onto.
+#   mirror:             true = every listed branch is an exact upstream copy:
+#                       it is compared with upstream BEFORE merge-upstream and,
+#                       if ahead, reported instead of merged (a merge would
+#                       entrench the drift). Default: true when upstream_org
+#                       is set, false otherwise. Non-OCA forks opt in
+#                       explicitly; the upstream is the fork's GitHub parent.
 #   install_forward_port: true = the distributor job pushes
 #                       `.github/workflows/forward-port.yml` to this fork
 #                       so labelled PRs cherry-pick across `branches`.
@@ -22,10 +27,15 @@
 #                       clean ones (PAT push ⇒ the fork's CI re-runs); conflicts
 #                       are reported, never pushed. Absent = skip. Opt-in per
 #                       fork — only set it where you carry not-yet-merged feature
-#                       branches that must track an advancing base.
+#                       branches that must track an advancing base. Branches
+#                       whose every PR is closed/merged, or whose commits are
+#                       all upstream already, are listed as "to retire"
+#                       instead of being rebased.
+#   rebase_exclude:     fnmatch globs carved out of rebase_globs — branches
+#                       parked on purpose (say why in a comment).
 
 forks:
-  # === OCA forks — primary 18.0 + 19.0 tracking ===
+  # === OCA forks — 18.0 / 19.0 / 20.0 mirrors ===
   - repo: ledoent/web
     branches: ["18.0", "19.0", "20.0"]
     upstream_org: OCA
@@ -123,6 +133,14 @@ forks:
     # the overlay, so merging upstream into `ledoent` is the wrong
     # direction (would drop the overlay's customizations under a
     # conflict). Only `19.0` gets fast-forward-synced via `branches:`.
+    #
+    # `20.0` is deliberately NOT synced either. Ours is OCA 19.0 + the
+    # `[UPD] 20.0` bootstrap commits (2026-09-20); OCA's 20.0 is an orphan
+    # skeleton started 2026-09-28 with no common ancestor, so merge-upstream
+    # can only 409. Ours is the base of `20.0-campaign` (pinned by the prod
+    # image, erp odoo-20/prod/repos.yaml) and of the open 20.0 fork PRs, so
+    # it must not be reset either. Re-base it onto OCA 20.0 once OCA's
+    # framework and base land (OCA#6046, #6068), then list it again.
     # The overlay AND the unmerged migration branches need a REBASE onto
     # 19.0 (the merge-upstream API can't rebase) — `rebase_globs` below
     # makes the daily fork-sync (fork_sync_digest.rebase_feature_branches)
@@ -130,11 +148,15 @@ forks:
     # force-push it, so the fork CI re-runs. Replaces the old "rebased
     # manually when it drifts" path that silently let `ledoent` fall 47
     # commits behind.
-    branches: ["19.0", "20.0"]
+    branches: ["19.0"]
     upstream_org: OCA
     upstream_track: "19.0"
     install_forward_port: false
     rebase_globs: ["ledoent", "19.0-mig-*", "19.0-fix-*"]
+    # Parked: real conflict with OCA#5881's valuation rewrite. Only the
+    # 2-line COA guard (= open OCA#5890) clearly survives; dropping the rest
+    # needs a lab check of outbound valuation sign first.
+    rebase_exclude: ["19.0-fix-stock-account-coa-account-type"]
 
   - repo: ledoent/server-tools
     branches: ["18.0", "19.0", "20.0"]
@@ -147,9 +169,10 @@ forks:
     upstream_org: OCA
     upstream_track: "19.0"
     install_forward_port: false
-    # ~16 not-yet-upstreamed submodule MIGs + a few fixes ride on top of
-    # OCA 19.0; keep them rebased nightly so each is mergeable when we open
-    # its PR (1-2/day cadence).
+    # Not-yet-upstreamed fixes ride on top of OCA 19.0; keep them rebased
+    # nightly so each stays mergeable. (The 19.0 submodule MIGs that used to
+    # live here were all merged upstream by ForgeFlow, OCA#647-#652, and
+    # retired 2026-11-29.)
     rebase_globs: ["19.0-mig-*", "19.0-fix-*"]
 
   - repo: ledoent/report-print-send
@@ -182,30 +205,37 @@ forks:
     branches: ["18.0", "19.0", "20.0"]
     upstream_org: null
     upstream_track: null
+    mirror: true
     install_forward_port: false
 
   - repo: ledoent/odoo-cloud-platform
+    # 19.0 carries our own commits on top of camptocamp's (monitoring_prometheus
+    # dependency fixes), so it is NOT a mirror: merge-upstream into it is right.
     branches: ["19.0"]
     upstream_org: null
     upstream_track: null
+    mirror: false
     install_forward_port: false
 
   # === self-hosted Sentry stack ===
-  # Sentry uses calendar versioning (26.x) + a fast-moving master.
-  # We track master so PR conflict detection on *-kencove rebase
-  # branches actually reflects reality. Without the sync, the fork's
-  # master sits frozen at fork-creation time (Feb 2026, 26.2.0) and
-  # every PR shows false conflicts against an obsolete base.
+  # Sentry uses calendar versioning (26.x) + a fast-moving master. Our
+  # customizations live on `<version>-ledoent` release branches cut from
+  # upstream tags (26.5.0-ledoent is what's deployed); master is tracked
+  # only as an accurate upstream base, so it is a mirror. It stopped being
+  # one when release PR #3 was merged into it (2026-05-20): every nightly
+  # merge-upstream then added a merge commit, until a conflict in
+  # project_seer_preferences.py turned it into a 409 (2026-10-22).
   - repo: ledoent/sentry
     branches: ["master"]
     upstream_org: null   # no [MIG]-style PR digest for non-OCA forks
     upstream_track: null
+    mirror: true
     install_forward_port: false
 
-  # ledoent/seer's upstream (getsentry/seer) is private, so the
-  # merge-upstream API call would 404 with our PAT. Tracked here only
-  # to document that we know it exists; sync stays manual via the
-  # feature/explorer-endpoints rebase pattern.
+  # ledoent/seer is not synced. Its GitHub fork parent is kencove/seer (a
+  # defunct org — not to be used) and the real upstream, getsentry/seer, is
+  # private, so merge-upstream has nothing usable to sync from. Sync stays
+  # manual via the feature/explorer-endpoints rebase pattern.
   # - repo: ledoent/seer
   #   branches: ["main"]
   #   upstream_org: null

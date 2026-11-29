@@ -2,9 +2,13 @@ name: fork-sync-and-digest
 
 # Daily org-level workflow:
 #
-#   1. Sync each tracked fork's listed branches (typically 18.0 + 19.0)
-#      with their upstream parent via /repos/.../merge-upstream — the
-#      same endpoint behind the green "Sync fork" button.
+#   1. Sync each tracked fork's listed branches (18.0 / 19.0 / 20.0 for
+#      the OCA forks) with their upstream parent via
+#      /repos/.../merge-upstream — the endpoint behind the "Sync fork"
+#      button. Mirror branches (forks.yml `mirror`) are compared with
+#      upstream first and reported, not merged, if they carry commits
+#      upstream doesn't. Then rebase opted-in feature branches
+#      (`rebase_globs`) onto the freshly synced base.
 #   2. Distribute the forward-port workflow template to every fork that
 #      opted in (forks.yml: install_forward_port: true) so labelled PRs
 #      cherry-pick across release branches.
