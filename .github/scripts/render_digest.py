@@ -61,6 +61,9 @@ def render(
         r for r in sync_only
         if r.get("diverged") and not r["skipped"]
     ]
+    # No common ancestor with upstream: the branch can never be synced.
+    # Reported on its own so it isn't mistaken for a merge conflict.
+    sync_orphan = [r for r in sync_only if r.get("orphan")]
     # Ahead only by the distributor's forward-port.yml chore commit.
     # Still not a mirror, so still not merged — but attributable to the
     # pipeline rather than a stray push, so it gets a footer line instead
@@ -77,6 +80,14 @@ def render(
     rebase_current = [r for r in rebase_results if r["rebase_status"] == "already-current"]
     rebase_conflict = [r for r in rebase_results if r["rebase_status"] == "conflict"]
     rebase_error = [r for r in rebase_results if r["rebase_status"] == "error"]
+    # Not rebased because there is nothing left to rebase for: the work is
+    # upstream or its PRs are closed. Listed once as "retire these", never
+    # counted as conflicts — the old digest re-reported them every night.
+    rebase_retire = [
+        r for r in rebase_results
+        if r["rebase_status"] in ("merged-upstream", "superseded", "pr-closed")
+    ]
+    rebase_excluded = [r for r in rebase_results if r["rebase_status"] == "excluded"]
 
     dist_fail = [r for r in distribution if r["action"] == "failed"]
     dist_created = [r for r in distribution if r["action"] == "created"]
@@ -103,6 +114,10 @@ def render(
         + (
             f' · <span style="color:#c80">{len(sync_diverged)} diverged</span>'
             if sync_diverged else ""
+        )
+        + (
+            f' · <span style="color:#c80">{len(sync_orphan)} no shared history</span>'
+            if sync_orphan else ""
         )
         + ledoent_summary
         + "</p>",
@@ -152,10 +167,37 @@ def render(
                     if len(unmanaged) > 5 else ""
                 )
                 commits_html = f"<ul>{items}{more}</ul>"
+            reset_html = ""
+            if r.get("safe_to_reset") and r.get("reset_sha"):
+                cmd = (
+                    f"gh api -X PATCH repos/{r['repo']}/git/refs/heads/{r['branch']} "
+                    f"-f sha={r['reset_sha']} -F force=true"
+                )
+                reset_html = (
+                    "<br><b>Safe to reset</b> — the ahead commits are only sync "
+                    "merges / the distributor's forward-port.yml, so nothing "
+                    "would be lost. Tag the old tip first; a protected branch "
+                    "needs <code>allow_force_pushes</code> for the duration:"
+                    f"<br><code>{html.escape(cmd)}</code>"
+                )
             lines.append(
                 f"<li><code>{html.escape(r['repo'])}</code> "
                 f"({html.escape(r['branch'])}): "
-                f"<b>{ahead} ahead</b>, {behind} behind{commits_html}</li>"
+                f"<b>{ahead} ahead</b>, {behind} behind{commits_html}{reset_html}</li>"
+            )
+        lines.append("</ul>")
+
+    if sync_orphan:
+        lines.append(
+            '<h3 style="color:#c80">⚠️ No shared history with upstream</h3>'
+            "<p>GitHub finds no common ancestor, so merge-upstream can only "
+            "fail. Remove the branch from <code>branches:</code> in "
+            "forks.yml, or rebuild it on the upstream branch.</p><ul>"
+        )
+        for r in sync_orphan:
+            lines.append(
+                f"<li><code>{html.escape(r['repo'])}</code> "
+                f"({html.escape(r['branch'])})</li>"
             )
         lines.append("</ul>")
 
@@ -221,6 +263,8 @@ def render(
                 f' · <span style="color:#c00">{len(rebase_error)} error</span>'
                 if rebase_error else ""
             )
+            + (f" · {len(rebase_retire)} to retire" if rebase_retire else "")
+            + (f" · {len(rebase_excluded)} excluded" if rebase_excluded else "")
             + "</p>"
         )
         if rebase_conflict or rebase_error:
@@ -244,7 +288,40 @@ def render(
                     f"({html.escape(r['branch'])}): {html.escape(r['message'])}</li>"
                 )
             lines.append("</ul>")
+        if rebase_retire:
+            lines.append(
+                "<p>Not rebased — nothing left to rebase for. Archive and "
+                "delete these branches:</p><ul>"
+            )
+            for r in rebase_retire:
+                lines.append(
+                    f"<li><code>{html.escape(r['repo'])}</code> "
+                    f"({html.escape(r['branch'])}): "
+                    f"<i>{html.escape(r['rebase_status'])}</i> — "
+                    f"{html.escape(r['message'])}</li>"
+                )
+            lines.append("</ul>")
 
+    if sync_skipped:
+        lines.append(
+            '<hr><p style="color:#888;font-size:11px"><b>Skipped:</b> '
+            + " · ".join(
+                f"<code>{html.escape(r['repo'])}@{html.escape(r['branch'])}</code>"
+                f" ({html.escape(r.get('skip_reason') or 'branch n/a')})"
+                for r in sync_skipped
+            )
+            + "</p>"
+        )
+    if rebase_excluded:
+        lines.append(
+            '<p style="color:#888;font-size:11px"><b>Excluded from rebasing '
+            "(forks.yml <code>rebase_exclude</code>):</b> "
+            + " · ".join(
+                f"<code>{html.escape(r['repo'])}@{html.escape(r['branch'])}</code>"
+                for r in rebase_excluded
+            )
+            + "</p>"
+        )
     if sync_managed_overlay:
         lines.append(
             '<hr><p style="color:#888;font-size:11px">'
@@ -269,6 +346,8 @@ def render(
         subject_parts.append(f"⚠️ {len(dist_fail)} dist fail")
     if sync_diverged:
         subject_parts.append(f"⚠️ {len(sync_diverged)} diverged")
+    if sync_orphan:
+        subject_parts.append(f"⚠️ {len(sync_orphan)} no shared history")
     if ledoent_fail:
         subject_parts.append(f"⚠️ {len(ledoent_fail)} ledoent fail")
     if rebase_conflict:

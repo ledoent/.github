@@ -306,3 +306,123 @@ def test_check_ledoent_branch_gitaggregate_fail(monkeypatch):
     assert r["status"] == 409
     assert "gitaggregate failed" in r["message"]
 
+
+
+# --- 2026-11-29: orphan upstream, merge-only divergence, non-OCA mirrors ---
+
+
+def test_no_common_ancestor_is_orphan_not_a_409(monkeypatch):
+    # ledoent/OpenUpgrade@20.0 vs OCA's orphan 20.0 skeleton: compare
+    # answers 404 "No common ancestor". The old code treated that as a
+    # flaky compare, fell through to merge-upstream, and got a 409 every
+    # night. It must be reported as orphan and never POSTed.
+    calls = _record_gh(
+        monkeypatch,
+        (404, {"message": "No common ancestor between OCA:20.0 and ledoent:20.0."}),
+    )
+    r = fork_sync_digest.sync_branch("ledoent/OpenUpgrade", "20.0", upstream_org="OCA")
+    assert r["orphan"] is True
+    assert r["status"] == 200
+    assert not any(m == "POST" for m, _ in calls)
+
+
+def _merge_commit(subject):
+    return {"commit": {"message": subject}, "parents": [{"sha": "a"}, {"sha": "b"}]}
+
+
+def test_merge_only_divergence_with_forward_port_delta_is_safe_to_reset(monkeypatch):
+    # social@18.0: one distributor chore + UI "Sync fork" merges, net
+    # delta = forward-port.yml only. Still diverged (merges are never
+    # whitelisted) but flagged resettable, with the upstream tip to use.
+    _patch_gh_sequence(monkeypatch, (200, {
+        "ahead_by": 3, "behind_by": 145,
+        "base_commit": {"sha": "upstreamtip"},
+        "commits": [
+            {"commit": {"message": "chore(ci): created forward-port.yml from ledoent/.github distributor"}, "parents": [{"sha": "p"}]},
+            _merge_commit("Merge branch 'OCA:18.0' into 18.0"),
+            _merge_commit("Merge branch 'OCA:18.0' into 18.0"),
+        ],
+        "files": [{"filename": ".github/workflows/forward-port.yml"}],
+    }))
+    r = fork_sync_digest.sync_branch("ledoent/social", "18.0", upstream_org="OCA")
+    assert r["diverged"] is True
+    assert r["safe_to_reset"] is True
+    assert r["reset_sha"] == "upstreamtip"
+
+
+def test_real_content_is_never_safe_to_reset(monkeypatch):
+    _patch_gh_sequence(monkeypatch, (200, {
+        "ahead_by": 1, "behind_by": 0,
+        "base_commit": {"sha": "upstreamtip"},
+        "commits": [_merge_commit("Merge branch 'OCA:18.0' into 18.0")],
+        "files": [{"filename": "social_x/models/foo.py"}],
+    }))
+    r = fork_sync_digest.sync_branch("ledoent/social", "18.0", upstream_org="OCA")
+    assert r["diverged"] is True
+    assert r["safe_to_reset"] is False
+    assert r["reset_sha"] is None
+
+
+def test_non_oca_mirror_is_guarded_against_its_github_parent(monkeypatch):
+    # ledoent/sentry@master (mirror: true, upstream_org null): the guard
+    # must compare against getsentry/sentry and refuse to merge, instead
+    # of POSTing merge-upstream into a diverged branch (409 nightly).
+    fork_sync_digest._PARENT_CACHE.pop("ledoent/sentry", None)
+    calls = _record_gh(
+        monkeypatch,
+        (200, {"parent": {"full_name": "getsentry/sentry", "default_branch": "master"}}),
+        _compare(136, "feat(sentry): 26.5.0 rebase + rename suffix to -ledoent (#3)", behind=3236),
+    )
+    r = fork_sync_digest.sync_branch("ledoent/sentry", "master", mirror=True)
+    assert ("GET", "/repos/getsentry/sentry/compare/getsentry:master...ledoent:master") in calls
+    assert not any(m == "POST" for m, _ in calls)
+    assert r["diverged"] is True
+
+
+def test_skip_reason_names_the_side_missing_the_branch(monkeypatch):
+    # merge-upstream says 404 "Branch not found" when EITHER side lacks it;
+    # sale-workflow@20.0 exists on OCA but not on the fork. The digest
+    # used to say "not on upstream".
+    _patch_gh_sequence(
+        monkeypatch,
+        (404, {"message": "Branch not found"}),   # merge-upstream
+        (404, {"message": "Branch not found"}),   # GET fork branch
+    )
+    r = fork_sync_digest.sync_branch("ledoent/sale-workflow", "20.0")
+    assert r["skipped"] is True
+    assert r["skip_reason"] == "missing on fork"
+
+
+def test_check_ledoent_branch_uses_real_parent_not_oca_fallback(monkeypatch):
+    # A non-OCA fork with a ledoent branch must be checked against its own
+    # parent and default branch, not OCA/<name>@18.0.
+    fork_sync_digest._PARENT_CACHE.pop("ledoent/y", None)
+    seen = {}
+    monkeypatch.setattr(fork_sync_digest, "require_token", lambda: "t")
+
+    def fake_gh(method, path, body=None):
+        if path == "/repos/ledoent/y/branches/ledoent":
+            return (200, {"name": "ledoent"})
+        if path == "/repos/ledoent/y":
+            return (200, {"parent": {"full_name": "acme/y", "default_branch": "main"}})
+        raise AssertionError(path)
+
+    import subprocess
+
+    class _Done:
+        returncode = 0
+        stdout = b""
+        stderr = b""
+
+    def fake_run(cmd, *a, **k):
+        if cmd[:3] == ["git", "remote", "add"]:
+            seen["url"] = cmd[-1]
+        if cmd[:2] == ["git", "fetch"]:
+            seen["branch"] = cmd[-1]
+        return _Done()
+
+    monkeypatch.setattr(fork_sync_digest, "gh", fake_gh)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    r = fork_sync_digest.check_ledoent_branch("ledoent/y", None, None)
+    assert seen == {"url": "https://github.com/acme/y.git", "branch": "main"}
+    assert r["check_status"] == "clean"

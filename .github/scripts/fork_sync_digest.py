@@ -119,7 +119,56 @@ def load_forks(path: str | Path = ".github/forks.yml") -> list[dict]:
     return out
 
 
-def sync_branch(repo: str, branch: str, upstream_org: str | None = None) -> dict:
+_PARENT_CACHE: dict[str, tuple[str | None, str | None]] = {}
+
+
+def _parent(repo: str) -> tuple[str | None, str | None]:
+    """(parent full_name, parent default branch) of a fork, or (None, None).
+
+    Cached per run: forks.yml lists each fork once, but the sync, the
+    ledoent check and the rebaser can all ask.
+    """
+    if repo not in _PARENT_CACHE:
+        status, body = gh("GET", f"/repos/{repo}")
+        parent = body.get("parent") if status == 200 and isinstance(body, dict) else None
+        _PARENT_CACHE[repo] = (
+            (parent.get("full_name"), parent.get("default_branch"))
+            if isinstance(parent, dict) else (None, None)
+        )
+    return _PARENT_CACHE[repo]
+
+
+# The only file a sync-only divergence may carry: the forward-port workflow
+# the distributor writes. Anything else in the net delta is real content.
+_RESETTABLE_FILES = frozenset({".github/workflows/forward-port.yml"})
+
+
+def _skip_reason(repo: str, branch: str) -> str:
+    """Say which side is missing the branch, instead of guessing from the
+    status code. merge-upstream answers 404 "Branch not found" both when
+    the fork lacks the branch and when the upstream does."""
+    status, _ = gh("GET", f"/repos/{repo}/branches/{urllib.parse.quote(branch, safe='')}")
+    if status == 404:
+        return "missing on fork"
+    return "missing on upstream"
+
+
+def sync_branch(
+    repo: str,
+    branch: str,
+    upstream_org: str | None = None,
+    mirror: bool | None = None,
+    upstream_repo: str | None = None,
+) -> dict:
+    """Sync one fork branch with its upstream.
+
+    `mirror` (default: True when `upstream_org` is set) says the branch is
+    an exact upstream copy and must be guarded before merge-upstream.
+    `upstream_repo` is the upstream "owner/name"; it defaults to
+    `<upstream_org>/<fork name>` and, for a mirror fork without an
+    upstream_org (e.g. ledoent/odoo → odoo/odoo), is resolved from the
+    fork's GitHub parent.
+    """
     result = {
         "repo": repo,
         "branch": branch,
@@ -127,12 +176,22 @@ def sync_branch(repo: str, branch: str, upstream_org: str | None = None) -> dict
         "message": "",
         "merge_type": None,
         "skipped": False,
+        "skip_reason": None,
         "ahead_by": None,
         "behind_by": None,
         "ahead_commits": [],
         "diverged": False,
         "managed_overlay": False,
+        "orphan": False,
+        "safe_to_reset": False,
+        "reset_sha": None,
     }
+    if mirror is None:
+        mirror = bool(upstream_org)
+    if mirror and not upstream_repo:
+        upstream_repo = (
+            f"{upstream_org}/{repo.split('/', 1)[1]}" if upstream_org else _parent(repo)[0]
+        )
 
     # Mirror guard — runs BEFORE merge-upstream, and that order is the
     # whole point. merge-upstream cannot fast-forward a branch that is
@@ -146,37 +205,59 @@ def sync_branch(repo: str, branch: str, upstream_org: str | None = None) -> dict
     # the fix is a human deciding what to do with those commits — not a
     # merge. So: report, and leave the branch alone.
     #
-    # (Only forks with an upstream_org are mirrors. Non-OCA forks —
-    # sentry, odoo-cloud-platform — legitimately carry customizations on
-    # the tracked branch, and merging upstream into them is correct.)
-    if upstream_org:
-        ahead, behind, subjects = _compare_with_upstream(
-            repo, upstream_org, branch
-        )
-        result["ahead_by"] = ahead
-        result["behind_by"] = behind
-        result["ahead_commits"] = subjects
+    # Mirrors are every OCA fork (upstream_org set) plus any non-OCA fork
+    # that opts in with `mirror: true` (ledoent/odoo, ledoent/sentry).
+    # odoo-cloud-platform legitimately carries customizations on its
+    # tracked branch, stays `mirror: false`, and keeps merging upstream.
+    if mirror and upstream_repo:
+        cmp = _compare_with_upstream(repo, upstream_repo, branch)
+        result["ahead_by"] = cmp["ahead"]
+        result["behind_by"] = cmp["behind"]
+        result["ahead_commits"] = cmp["subjects"]
+        if cmp["note"] == "orphan":
+            # The compare API answers 404 "No common ancestor". merge-upstream
+            # would only 409 on it, every night, with no hint why. Report the
+            # real condition and leave the branch alone.
+            result["orphan"] = True
+            result["status"] = 200
+            result["message"] = (
+                f"no common history with {upstream_repo}:{branch} — this "
+                f"branch cannot be synced. Drop it from `branches:` or "
+                f"rebuild it on the upstream branch."
+            )
+            return result
+        ahead = cmp["ahead"]
         if ahead and ahead > 0:
-            unmanaged = [s for s in subjects if not _is_managed_commit(s)]
+            unmanaged = [s for s in cmp["subjects"] if not _is_managed_commit(s)]
             result["diverged"] = bool(unmanaged)
             result["managed_overlay"] = not unmanaged
+            # Every ahead commit is a sync merge or the distributor's chore,
+            # and the net content delta is at most forward-port.yml: nothing
+            # would be lost by resetting to the upstream tip. Report it as
+            # such — with the command — but never reset automatically.
+            result["safe_to_reset"] = bool(
+                cmp["only_merges_or_managed"]
+                and cmp["files"] is not None
+                and set(cmp["files"]) <= _RESETTABLE_FILES
+                and cmp["base_sha"]
+            )
+            result["reset_sha"] = cmp["base_sha"] if result["safe_to_reset"] else None
             result["status"] = 200
             result["message"] = (
                 f"not a mirror: {ahead} commit(s) ahead of "
-                f"{upstream_org}:{branch} — refusing to merge (that would "
-                f"add a merge commit and entrench the drift). Reset the "
-                f"branch to the upstream tip, or move the commits to a "
-                f"feature branch."
+                f"{upstream_repo.split('/', 1)[0]}:{branch} — refusing to "
+                f"merge (that would add a merge commit and entrench the "
+                f"drift). Reset the branch to the upstream tip, or move the "
+                f"commits to a feature branch."
             )
             return result
 
     status, body = gh("POST", f"/repos/{repo}/merge-upstream", {"branch": branch})
     msg = body.get("message", "")
-    # "Branch n/a" responses we expect on forks that haven't cut a 20.0
-    # (or any future release) yet. Two API shapes for the same condition:
-    #   422 + "does not exist" — branch isn't on the fork at all
-    #   404 + "Branch not found" — branch isn't on the upstream either
-    # Both are "skipped", not "failed".
+    # "Branch n/a" responses: the branch exists on only one side. Two API
+    # shapes for the same condition — 422 "does not exist" and 404 "Branch
+    # not found" — and the 404 is returned whichever side lacks it, so
+    # _skip_reason() asks which. Either way it is "skipped", not "failed".
     skipped = (status == 422 and "does not exist" in msg.lower()) or (
         status == 404 and "branch not found" in msg.lower()
     )
@@ -184,34 +265,57 @@ def sync_branch(repo: str, branch: str, upstream_org: str | None = None) -> dict
     result["message"] = msg
     result["merge_type"] = body.get("merge_type")
     result["skipped"] = skipped
+    if skipped:
+        result["skip_reason"] = _skip_reason(repo, branch)
     return result
 
 
-def _compare_with_upstream(
-    fork_repo: str, upstream_org: str, branch: str
-) -> tuple[int | None, int | None, list[str]]:
-    """Return (ahead_by, behind_by, ahead_commit_subjects).
+def _compare_with_upstream(fork_repo: str, upstream_repo: str, branch: str) -> dict:
+    """Compare a fork branch with the same branch on `upstream_repo`.
 
-    `ahead_commit_subjects` is the first line of each commit the fork
-    has that upstream doesn't — used to classify the divergence as
-    managed (structural overlay) vs. real (someone pushed work to a
-    series branch). Returns (None, None, []) on any API error so a
-    flaky compare doesn't mask a successful sync.
+    Returns a dict:
+      ahead, behind   counts (None if the compare failed)
+      subjects        first line of each commit the fork has and upstream
+                      doesn't — classifies managed overlay vs. real work
+      only_merges_or_managed
+                      every ahead commit is a merge or a managed chore
+      files           net changed paths (None if the compare failed)
+      base_sha        upstream tip the compare used
+      note            None | "orphan" (no common ancestor) | "error"
+
+    A flaky compare must not mask a successful sync, so "error" lets the
+    caller fall through to merge-upstream.
     """
     fork_owner = fork_repo.split("/", 1)[0]
-    repo_name = fork_repo.split("/", 1)[1]
+    up_owner = upstream_repo.split("/", 1)[0]
     path = (
-        f"/repos/{upstream_org}/{repo_name}/compare/"
-        f"{upstream_org}:{branch}...{fork_owner}:{branch}"
+        f"/repos/{upstream_repo}/compare/"
+        f"{up_owner}:{branch}...{fork_owner}:{branch}"
     )
     status, body = gh("GET", path)
+    out = {
+        "ahead": None, "behind": None, "subjects": [],
+        "only_merges_or_managed": False, "files": None, "base_sha": None,
+        "note": None,
+    }
     if status != 200:
-        return None, None, []
-    subjects = [
-        (c.get("commit", {}).get("message") or "").split("\n", 1)[0]
-        for c in body.get("commits", [])
+        msg = (body.get("message") or "") if isinstance(body, dict) else ""
+        out["note"] = "orphan" if status == 404 and "no common ancestor" in msg.lower() else "error"
+        return out
+    commits = body.get("commits", [])
+    out["subjects"] = [
+        (c.get("commit", {}).get("message") or "").split("\n", 1)[0] for c in commits
     ]
-    return body.get("ahead_by"), body.get("behind_by"), subjects
+    out["only_merges_or_managed"] = bool(commits) and all(
+        len(c.get("parents") or []) > 1 or _is_managed_commit(s)
+        for c, s in zip(commits, out["subjects"])
+    )
+    if "files" in body:
+        out["files"] = [f.get("filename") for f in body.get("files") or []]
+    out["base_sha"] = (body.get("base_commit") or {}).get("sha")
+    out["ahead"] = body.get("ahead_by")
+    out["behind"] = body.get("behind_by")
+    return out
 
 
 def check_ledoent_branch(repo: str, upstream_org: str | None, upstream_track: str | None) -> dict | None:
@@ -221,12 +325,26 @@ def check_ledoent_branch(repo: str, upstream_org: str | None, upstream_track: st
         return None  # No ledoent branch exists on this fork, skip
 
     print(f"  Testing ledoent branch for {repo}...", file=sys.stderr)
-    base_branch = upstream_track or "18.0"
-    token = require_token()
+    # Target the fork's real upstream. The old fallbacks ("OCA", "18.0")
+    # pointed a non-OCA fork at a repo that isn't its parent and at a
+    # series nobody tracks any more.
+    parent_repo, parent_default = (None, None)
+    if not (upstream_org and upstream_track):
+        parent_repo, parent_default = _parent(repo)
+    base_branch = upstream_track or parent_default
     repo_name = repo.split("/", 1)[1]
+    upstream_full = f"{upstream_org}/{repo_name}" if upstream_org else parent_repo
+    if not upstream_full or not base_branch:
+        return {
+            "repo": repo, "branch": "ledoent", "check_type": "rebase_check",
+            "status": 500, "check_status": "error",
+            "message": "cannot resolve the fork's upstream repo/branch "
+                       "(set upstream_org/upstream_track in forks.yml)",
+            "skipped": False,
+        }
+    token = require_token()
     fork_url = f"https://x-access-token:{token}@github.com/{repo}.git"
-    upstream_org_name = upstream_org or "OCA"
-    upstream_url = f"https://github.com/{upstream_org_name}/{repo_name}.git"
+    upstream_url = f"https://github.com/{upstream_full}.git"
 
     check_status = "error"
     error_msg = ""
@@ -351,8 +469,20 @@ def _rebase_one(
 
     cnt = git("rev-list", "--count", f"origin/{branch}..{base_ref}")
     behind = int(cnt.stdout.decode().strip() or "0") if cnt.returncode == 0 else None
+    own = git("rev-list", "--count", f"{base_ref}..origin/{branch}")
+    ahead = int(own.stdout.decode().strip() or "0") if own.returncode == 0 else None
+    if ahead == 0:
+        # Every commit is already in the base: the work merged upstream and
+        # the nightly rebase emptied the branch. Rebasing it again is noise.
+        return row(200, "merged-upstream", behind, "no commits of its own — retire the branch")
     if behind == 0:
         return row(200, "already-current", 0, "up to date with base")
+    # Patch-equivalent upstream (e.g. squash-merged, or re-done by someone
+    # else with the same diff): `git cherry` marks such commits with "-".
+    cherry = git("cherry", base_ref, f"origin/{branch}")
+    marks = [ln[:1] for ln in cherry.stdout.decode().splitlines() if ln.strip()]
+    if cherry.returncode == 0 and marks and all(m == "-" for m in marks):
+        return row(200, "superseded", behind, "every commit is already upstream (git cherry) — retire the branch")
 
     # The exact remote tip we just fetched — used as an explicit lease below.
     remote_sha = git("rev-parse", f"origin/{branch}").stdout.decode().strip()
@@ -375,7 +505,12 @@ def _rebase_one(
             ["git", "-c", "core.hooksPath=/dev/null", "rebase", "--abort"],
             cwd=repo_dir, capture_output=True, env=env,
         )
-        return row(409, "conflict", behind, "conflict in: " + ", ".join(files[:8]))
+        # How stale the branch's base is — the date of the base commit it
+        # was cut from. A conflict on a months-old base usually means the
+        # work landed upstream in another form; a fresh one is real.
+        based = git("log", "-1", "--format=%cs", mergebase).stdout.decode().strip()
+        age = f" · base from {based}" if based else ""
+        return row(409, "conflict", behind, "conflict in: " + ", ".join(files[:8]) + age)
 
     # PAT-authed push ⇒ re-triggers the fork's tests/pre-commit (a GITHUB_TOKEN
     # push would not). Explicit lease (<ref>:<oid>) rather than the bare form:
@@ -392,24 +527,72 @@ def _rebase_one(
     return row(200, "rebased", behind, f"rebased onto {base_branch} (+{behind})")
 
 
-def rebase_feature_branches(repo: str, globs: list[str], base_branch: str) -> list[dict]:
+def _pr_state(repo: str, upstream_repo: str | None, branch: str) -> str:
+    """'open' if any PR from this head is open on the fork or upstream,
+    'closed' if PRs exist but all are closed/merged, 'none' if there are no
+    PRs. (REST reports merged PRs as state "closed".)"""
+    owner = repo.split("/", 1)[0]
+    head = urllib.parse.quote(f"{owner}:{branch}", safe="")
+    seen = False
+    for target in filter(None, (repo, upstream_repo)):
+        status, body = gh("GET", f"/repos/{target}/pulls?state=all&head={head}&per_page=20")
+        if status != 200 or not isinstance(body, list):
+            return "open"  # can't tell — err on the side of rebasing
+        for pr in body:
+            seen = True
+            if pr.get("state") == "open":
+                return "open"
+    return "closed" if seen else "none"
+
+
+def rebase_feature_branches(
+    repo: str,
+    globs: list[str],
+    base_branch: str,
+    exclude: list[str] | None = None,
+    upstream_repo: str | None = None,
+) -> list[dict]:
     """Rebase fork feature branches matching `globs` onto the fork's freshly
     synced `base_branch`, force-pushing clean rebases and reporting conflicts.
+
+    Skipped without cloning: branches matching `exclude` (forks.yml
+    `rebase_exclude:` — parked on purpose), and branches whose every PR on
+    the fork and upstream is closed or merged (nothing will ever consume
+    the rebase). Branches with no PR at all are still rebased — some are
+    aggregated by repos.yaml without one.
 
     Runs AFTER the merge-upstream sync in the same fork iteration, so
     `origin/<base_branch>` already reflects upstream. Whole-fork failures
     (clone, etc.) collapse to a single error row so the digest still renders.
     """
-    branches = _list_matching_branches(repo, globs)
-    if not branches:
+    matched = _list_matching_branches(repo, globs)
+    if not matched:
         return []
+
+    def skip_row(branch: str, status: str, message: str) -> dict:
+        return {
+            "repo": repo, "branch": branch, "check_type": "feature_rebase",
+            "status": 200, "rebase_status": status, "behind": None,
+            "message": message, "skipped": False,
+        }
+
+    results: list[dict] = []
+    branches: list[str] = []
+    for b in matched:
+        if any(fnmatch.fnmatch(b, g) for g in exclude or []):
+            results.append(skip_row(b, "excluded", "rebase_exclude in forks.yml"))
+        elif _pr_state(repo, upstream_repo, b) == "closed":
+            results.append(skip_row(b, "pr-closed", "every PR from this branch is closed or merged — retire the branch"))
+        else:
+            branches.append(b)
+    if not branches:
+        return results
     print(
         f"  Rebasing {len(branches)} feature branch(es) on {repo} onto {base_branch}...",
         file=sys.stderr,
     )
     token = require_token()
     fork_url = f"https://x-access-token:{token}@github.com/{repo}.git"
-    results: list[dict] = []
     try:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
             repo_dir = Path(tmpdir) / "repo"
@@ -418,7 +601,7 @@ def rebase_feature_branches(repo: str, globs: list[str], base_branch: str) -> li
                 cwd=tmpdir, capture_output=True,
             )
             if clone.returncode != 0:
-                return [{
+                return results + [{
                     "repo": repo, "branch": "(clone)", "check_type": "feature_rebase",
                     "status": 500, "rebase_status": "error", "behind": None,
                     "message": f"clone failed: {clone.stderr.decode()[:300]}",
@@ -478,14 +661,26 @@ def main() -> int:
     sync_results: list[dict] = []
     rebase_results: list[dict] = []
     for f in forks:
+        mirror = f.get("mirror")
+        if mirror is None:
+            mirror = bool(f.get("upstream_org"))
+        repo_name = f["repo"].split("/", 1)[1]
+        upstream_repo = (
+            f"{f['upstream_org']}/{repo_name}" if f.get("upstream_org") else _parent(f["repo"])[0]
+        )
         for branch in f.get("branches", []):
-            res = sync_branch(f["repo"], branch, upstream_org=f.get("upstream_org"))
+            res = sync_branch(
+                f["repo"], branch, upstream_org=f.get("upstream_org"),
+                mirror=mirror, upstream_repo=upstream_repo,
+            )
             sync_results.append(res)
             tag = "SKIP" if res["skipped"] else (
                 res.get("merge_type") or str(res["status"])
             )
             if res.get("diverged"):
                 tag = f"{tag} DIVERGED+{res['ahead_by']}"
+            if res.get("orphan"):
+                tag = f"{tag} ORPHAN"
             print(f"  {res['repo']}@{branch:>10}  -> {tag}", file=sys.stderr)
 
         # Check ledoent branch if it exists on the fork
@@ -501,7 +696,10 @@ def main() -> int:
         globs = f.get("rebase_globs")
         if globs:
             base = f.get("upstream_track") or "19.0"
-            for r in rebase_feature_branches(f["repo"], globs, base):
+            for r in rebase_feature_branches(
+                f["repo"], globs, base,
+                exclude=f.get("rebase_exclude"), upstream_repo=upstream_repo,
+            ):
                 rebase_results.append(r)
                 print(
                     f"  {r['repo']}@{r['branch']}  -> REBASE {r['rebase_status'].upper()}",
